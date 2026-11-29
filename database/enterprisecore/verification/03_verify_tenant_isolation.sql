@@ -19,6 +19,8 @@
 --   T9  switching the claim to the other tenant flips visibility (the switch really is the
 --       only lever, i.e. no session residue)
 --   T10 DELETE only reaches rows the caller administers
+--   T11 a tenant admin READS an account-wide grant (tenant_id IS NULL), which is the case the
+--       row-scoped can_access_scope() call used to hide
 --
 -- All fixtures are created as core_migrator (owner) inside this transaction and ROLLED BACK.
 --
@@ -70,6 +72,14 @@ insert into core.audit_entry (customer_account_id, tenant_id, organization_id, a
     ('bbbbbbbb-0000-4000-8000-000000000001', 'bbbbbbbb-0000-4000-8000-000000000011',
      'bbbbbbbb-0000-4000-8000-000000000021', '22222222-2222-4222-8222-222222222222',
      'organization.created', 'organization', 'bbbbbbbb-0000-4000-8000-000000000021');
+
+-- The ACCOUNT-WIDE grant (tenant_id IS NULL): one concession for the whole customer, created by an
+-- account-level actor — which is why it is inserted here as the owner and not by Alice (T6 proves
+-- a tenant admin cannot create one). T11 proves she must still be able to READ it: that is the
+-- point of granting once for the whole customer.
+insert into core.entitlement (id, customer_account_id, tenant_id, feature_key) values
+    ('eeeeeeee-0000-4000-8000-000000000002', 'aaaaaaaa-0000-4000-8000-000000000001', null,
+     'core.account_wide');
 
 -- =====================================================================================
 -- Switch to the runtime role with ALICE's tenant context. From here on, everything is subject
@@ -185,9 +195,12 @@ end $$;
 do $$
 declare v_state text := '00000';
 begin
+    -- A feature key of its own, so this assertion can only fail on the privilege: the account-wide
+    -- grant inserted in the fixtures already occupies ('alpha', NULL, 'core.account_wide') in the
+    -- unique live key, and a duplicate would mask the message this test is about.
     begin
         insert into core.entitlement (customer_account_id, tenant_id, feature_key)
-        values ('aaaaaaaa-0000-4000-8000-000000000001', null, 'core.account_wide');
+        values ('aaaaaaaa-0000-4000-8000-000000000001', null, 'core.account_wide_probe');
     exception when others then v_state := sqlstate;
     end;
     if v_state = '00000' then
@@ -200,10 +213,8 @@ end $$;
 
 \echo ''
 \echo '=== T7. Tenant-scoped entitlement: grant, use, revoke, and revocation is terminal ==='
+\echo '--- T7a. the tenant admin may grant a tenant-scoped entitlement ---'
 do $$
-declare
-    v_state   text := '00000';
-    v_version bigint;
 begin
     insert into core.entitlement (id, customer_account_id, tenant_id, feature_key)
     values ('eeeeeeee-0000-4000-8000-000000000001',
@@ -211,36 +222,61 @@ begin
             'aaaaaaaa-0000-4000-8000-000000000011',
             'core.documents');
 
+    if not exists (select 1 from core.entitlement
+                   where id = 'eeeeeeee-0000-4000-8000-000000000001') then
+        raise exception 'FAIL T7a: the grant it just created is not visible in its own context';
+    end if;
+
+    raise notice 'OK T7a: the tenant admin created a tenant-scoped grant';
+end $$;
+
+-- The entitlement helpers are SECURITY DEFINER and accept the identifier of the caller's choosing,
+-- so 0009 revoked EXECUTE from core_runtime (cross-account existence oracle, no consumer). The
+-- runtime therefore verifies the DATA through the policies of 0008 and the OWNER verifies the
+-- helpers: two separate assertions, both explicit, instead of one weakening the other.
+set local role core_migrator;
+
+\echo '--- T7b. the live grant reads as active, and only inside its own tenant ---'
+do $$
+begin
     if not core.is_entitlement_active('eeeeeeee-0000-4000-8000-000000000001') then
-        raise exception 'FAIL T7: a freshly granted entitlement is not active';
+        raise exception 'FAIL T7b: a freshly granted entitlement is not active';
     end if;
     if not core.has_entitlement('aaaaaaaa-0000-4000-8000-000000000001', 'core.documents',
                                 'aaaaaaaa-0000-4000-8000-000000000011') then
-        raise exception 'FAIL T7: has_entitlement() did not see the live grant';
+        raise exception 'FAIL T7b: has_entitlement() did not see the live grant';
     end if;
     if core.has_entitlement('aaaaaaaa-0000-4000-8000-000000000001', 'core.documents',
                             'bbbbbbbb-0000-4000-8000-000000000011') then
-        raise exception 'FAIL T7: a tenant-scoped grant leaked into another tenant';
+        raise exception 'FAIL T7b: a tenant-scoped grant leaked into another tenant';
     end if;
 
+    raise notice 'OK T7b: is_entitlement_active/has_entitlement answer correctly for a live grant';
+end $$;
+
+set local role core_runtime;
+
+\echo '--- T7c. revocation is effective, versioned and terminal ---'
+do $$
+declare
+    v_state   text := '00000';
+    v_version bigint;
+    v_revoked timestamptz;
+begin
     update core.entitlement
     set revoked_at = now(),
         revocation_reason = 'purchase cancelled',
         revoked_by = '11111111-1111-4111-8111-111111111111'
     where id = 'eeeeeeee-0000-4000-8000-000000000001';
 
-    if core.is_entitlement_active('eeeeeeee-0000-4000-8000-000000000001') then
-        raise exception 'FAIL T7: a revoked entitlement is still active';
-    end if;
-    if core.has_entitlement('aaaaaaaa-0000-4000-8000-000000000001', 'core.documents',
-                            'aaaaaaaa-0000-4000-8000-000000000011') then
-        raise exception 'FAIL T7: has_entitlement() still sees the revoked grant';
-    end if;
-
-    select e.version into v_version from core.entitlement e
+    select e.version, e.revoked_at into v_version, v_revoked
+    from core.entitlement e
     where e.id = 'eeeeeeee-0000-4000-8000-000000000001';
+    if v_revoked is null then
+        raise exception 'FAIL T7c: the revocation did not reach the row';
+    end if;
     if v_version <> 2 then
-        raise exception 'FAIL T7: expected version 2 after one update, got %', v_version;
+        raise exception 'FAIL T7c: expected version 2 after one update, got %', v_version;
     end if;
 
     begin
@@ -249,10 +285,58 @@ begin
     exception when others then v_state := sqlstate;
     end;
     if v_state = '00000' then
-        raise exception 'FAIL T7: a revocation was undone';
+        raise exception 'FAIL T7c: a revocation was undone';
     end if;
 
-    raise notice 'OK T7: grant works, revocation is effective, version bumped, un-revoke refused';
+    raise notice 'OK T7c: revocation applied, version bumped, un-revoke refused';
+end $$;
+
+set local role core_migrator;
+
+\echo '--- T7d. the revoked grant is inactive for the helpers too ---'
+do $$
+begin
+    if core.is_entitlement_active('eeeeeeee-0000-4000-8000-000000000001') then
+        raise exception 'FAIL T7d: a revoked entitlement is still active';
+    end if;
+    if core.has_entitlement('aaaaaaaa-0000-4000-8000-000000000001', 'core.documents',
+                            'aaaaaaaa-0000-4000-8000-000000000011') then
+        raise exception 'FAIL T7d: has_entitlement() still sees the revoked grant';
+    end if;
+
+    raise notice 'OK T7d: revocation is terminal for the helpers as well';
+end $$;
+
+set local role core_runtime;
+
+\echo ''
+\echo '=== T11. A tenant admin reads an ACCOUNT-WIDE grant (tenant_id IS NULL) ==='
+do $$
+declare
+    v_count  bigint;
+    v_wide   bigint;
+begin
+    -- The grant exists for the whole customer and was inserted by the owner in the fixtures.
+    -- Alice administers Alpha's tenant only, and membership_single_scope (0004) keeps her
+    -- membership from carrying a customer_account_id — so a policy that asked
+    -- can_access_scope(customer_account_id, tenant_id, null) with the ROW's NULL tenant could only
+    -- ever be satisfied by an account-level membership, and she would see zero rows for a grant
+    -- that applies to her tenant.
+    select count(*) into v_count
+    from core.entitlement
+    where id = 'eeeeeeee-0000-4000-8000-000000000002';
+    if v_count <> 1 then
+        raise exception 'FAIL T11: a tenant admin cannot read the account-wide grant (saw % rows)', v_count;
+    end if;
+
+    select count(*) into v_wide
+    from core.entitlement
+    where tenant_id is null and customer_account_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+    if v_wide <> 1 then
+        raise exception 'FAIL T11: expected exactly 1 account-wide row, got %', v_wide;
+    end if;
+
+    raise notice 'OK T11: the account-wide grant is visible from a tenant context';
 end $$;
 
 \echo ''

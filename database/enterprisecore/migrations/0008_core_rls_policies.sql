@@ -40,6 +40,10 @@
 -- Looped rather than hand-listed so a table added by a future migration cannot be forgotten:
 -- re-running this migration covers it. Verification/01 fails if any core table ends up with RLS
 -- disabled, which is the failure this loop exists to prevent.
+--
+-- core.schema_migrations is skipped BY NAME: it is the release ledger (created by 0011, not by
+-- the migrator) and it is release metadata, not tenant data. The re-run of this loop must not
+-- bolt the tenant policies of this file onto it — see 0011 for the posture it does have.
 -- -------------------------------------------------------------------------------------
 do $$
 declare
@@ -51,6 +55,7 @@ begin
         join pg_namespace n on n.oid = c.relnamespace
         where n.nspname = 'core'
           and c.relkind = 'r'
+          and c.relname <> 'schema_migrations'
     loop
         execute format('alter table core.%I enable row level security', t.relname);
     end loop;
@@ -63,6 +68,10 @@ end $$;
 -- future migration adds. So even if somebody later writes `create policy ... using (true)`, a
 -- deactivated or unprovisioned subject still gets nothing. This is the single cheapest insurance
 -- policy in the schema.
+--
+-- core.schema_migrations is skipped here too, for the reason given above: a restrictive
+-- active-subject gate would demand a `sub` claim during a release, and a release session has no
+-- claims at all — the gate would lock the migrator out of the ledger it writes.
 -- -------------------------------------------------------------------------------------
 do $$
 declare
@@ -74,6 +83,7 @@ begin
         join pg_namespace n on n.oid = c.relnamespace
         where n.nspname = 'core'
           and c.relkind = 'r'
+          and c.relname <> 'schema_migrations'
     loop
         execute format(
             'drop policy if exists %I on core.%I',
@@ -241,18 +251,54 @@ create policy membership_runtime_delete on core.membership
 -- -------------------------------------------------------------------------------------
 -- core.entitlement
 --
--- Read: within the current account, and a tenant-scoped entitlement only inside the current
--- tenant. Account-wide rows (tenant_id IS NULL) stay visible from a tenant context — that is the
--- point of granting once for the whole customer.
--- Write: owner/admin, pinned to the claim account and tenant. INSERT additionally forbids
--- creating an already-revoked row: revocation is an UPDATE on a live grant, never a birth defect.
+-- Read: the row must belong to the CLAIM account, and the CALLER'S CONTEXT must authenticate
+-- access to that account. The write policies below keep using the ROW's columns (they must: they
+-- pin the row being written); the read policy deliberately does not, and that difference is the
+-- whole point of this comment.
+--
+-- WHY THE CLAIM CHAIN AND NOT THE ROW: for an account-wide row (tenant_id IS NULL) the row-scoped
+-- call can_access_scope(customer_account_id, NULL, NULL) reaches membership_role_for() with both
+-- the tenant and the organization argument NULL, so it only ever satisfies an ACCOUNT-level
+-- membership. core.membership_single_scope (0004) forbids a tenant membership from carrying a
+-- customer_account_id, so a tenant administrator could never see the grant made for the whole
+-- customer — the exact opposite of what this file promises one sentence below. Passing the claim
+-- chain resolves through the same one-way hierarchy as every other policy here: an account
+-- membership covers the account, a tenant membership covers its tenant (and therefore reads the
+-- account-wide grants of that tenant's account), an organization membership covers its
+-- organization. A tenant-scoped row stays pinned to the claim tenant, so switching the tenant
+-- claim still switches what is visible. An ORGANIZATION membership also reaches them: the account is
+-- derived DOWN from the organization row, so an org member reads the account-wide grants of the
+-- account it belongs to — they apply to its organization too. What the read policy still forbids,
+-- and what the write policies keep forbidding, is CREATING one without an account-level membership.
+--
+-- Account-wide rows (tenant_id IS NULL) are therefore visible from a tenant context — that is the
+-- point of granting once for the whole customer — and a tenant-scoped row is visible only inside
+-- its own tenant.
+--
+-- NULL CONTEXT STILL RETURNS ZERO ROWS, by three-valued logic and not by luck:
+--
+--     customer_account_id = core.current_customer_account_id()   with no claim  →  NULL
+--     NULL and <anything>                                        →  NULL, never TRUE
+--
+-- `tenant_id is null` is TRUE for an account-wide row, but the AND still carries the NULL account
+-- comparison, so a row-level "this grant is account-wide" test can never stand in for "the caller
+-- belongs here". Independently, can_access_scope(NULL, NULL, NULL) returns false, so both
+-- conjuncts deny on their own. Verification/02 proves the behaviour with an empty claims payload
+-- and verification/03 proves that a real tenant context flips visibility and nothing else.
+--
+-- Write: owner/admin, pinned to the claim account and tenant, unchanged and strict. INSERT
+-- additionally forbids creating an already-revoked row: revocation is an UPDATE on a live grant,
+-- never a birth defect.
 -- -------------------------------------------------------------------------------------
 drop policy if exists entitlement_runtime_select on core.entitlement;
 create policy entitlement_runtime_select on core.entitlement
     for select to core_runtime
     using (customer_account_id = core.current_customer_account_id()
        and (tenant_id is null or tenant_id = core.current_tenant_id())
-       and core.can_access_scope(customer_account_id, tenant_id, null));
+       and core.can_access_scope(
+               core.current_customer_account_id(),
+               core.current_tenant_id(),
+               core.current_organization_id()));
 
 drop policy if exists entitlement_runtime_insert on core.entitlement;
 create policy entitlement_runtime_insert on core.entitlement

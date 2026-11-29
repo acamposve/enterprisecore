@@ -33,6 +33,32 @@
 -- storage.objects already has RLS enabled by Supabase. This migration does NOT disable it, does
 -- not touch its other policies, and asserts that RLS is still on.
 --
+-- =====================================================================================
+-- KNOWN LIMIT — A SUPABASE JWT DOES NOT SATISFY THESE POLICIES (declared, not hidden)
+--
+-- Every predicate below compares the object path to core.current_tenant_id(), and that reader
+-- reads request.jwt.claims ->> 'core_tenant_id'. That claim is added SERVER-SIDE by the Core,
+-- after it has authorised the subject for the scope (0002), and Supabase Auth does not sign it:
+-- an access token issued by Supabase Auth carries sub/role/exp/aud and nothing named
+-- core_tenant_id. So a request that reaches the Storage API with such a token has no tenant
+-- claim, current_tenant_id() returns NULL, every predicate evaluates to NULL and NO object is
+-- visible. Fail-closed, and also:
+--
+--   * the Storage API with a plain Supabase JWT is NOT a working access path today;
+--   * these policies are evaluable only when the context is injected by something that can set
+--     GUCs on the database connection — the Core itself, or an Edge Function holding a
+--     privileged role — and that machinery is not part of this delivery;
+--   * the `core_runtime` branch that earlier revisions listed here has been REMOVED, not fixed:
+--     core_runtime holds no privilege on storage.objects and no migration in this directory
+--     grants one, so a policy naming that role could never be the deciding factor. It described
+--     an access path that does not exist, which is worse than an obvious gap.
+--
+-- The functional storage path — who mints the claim, which role performs the object operation, how
+-- signed URLs are issued and revoked, where the bucket policy lives — is PENDING DESIGN and is
+-- recorded as such in database/README.md §4. This file deliberately does not invent one: a strict
+-- policy that nothing satisfies is honest about the state of the system, whereas a second access
+-- route added to "make storage work" is precisely how a prefix convention stops being a boundary.
+--
 -- APPLY THIS FILE AS THE PROJECT OWNER (postgres/supabase_admin), not as core_migrator: policies
 -- on storage.objects can only be created by a role that can administer that table, and
 -- core_migrator is not that role. The check below fails with a clear message if it is attempted
@@ -88,11 +114,11 @@ begin
     -- ---------------------------------------------------------------------------------
     -- Policies
     --
-    -- Applied to both roles that can reach objects:
-    --   authenticated  the Supabase Storage HTTP API evaluates the caller's JWT as this role
-    --   core_runtime   a Postgres-side access path (storage schema functions) would evaluate
-    --                  as the connection role
-    -- Both get the same prefix rule; neither gets anything else.
+    -- Applied to `authenticated` only: that is the role the Supabase Storage HTTP API evaluates
+    -- the caller's JWT as. The `core_runtime` branch this file used to carry is gone — the role
+    -- has no privilege on storage.objects, so the branch could never decide anything (see the
+    -- KNOWN LIMIT block in the header, which also explains why `authenticated` alone cannot
+    -- satisfy the predicate with a Supabase-issued token yet).
     --
     -- (storage.foldername(name))[1] is the first PATH SEGMENT: 'tenant'.
     -- (storage.foldername(name))[2] is the second:  <tenant_uuid>.
@@ -104,7 +130,7 @@ begin
         drop policy if exists core_documents_select on storage.objects$ddl$);
     execute format($ddl$
         create policy core_documents_select on storage.objects
-            for select to authenticated, core_runtime
+            for select to authenticated
             using (
                 bucket_id = %L
                 and (storage.foldername(name))[1] = 'tenant'
@@ -116,7 +142,7 @@ begin
         drop policy if exists core_documents_insert on storage.objects$ddl$);
     execute format($ddl$
         create policy core_documents_insert on storage.objects
-            for insert to authenticated, core_runtime
+            for insert to authenticated
             with check (
                 bucket_id = %L
                 and (storage.foldername(name))[1] = 'tenant'
@@ -130,7 +156,7 @@ begin
         drop policy if exists core_documents_update on storage.objects$ddl$);
     execute format($ddl$
         create policy core_documents_update on storage.objects
-            for update to authenticated, core_runtime
+            for update to authenticated
             using (
                 bucket_id = %L
                 and (storage.foldername(name))[1] = 'tenant'
@@ -148,7 +174,7 @@ begin
         drop policy if exists core_documents_delete on storage.objects$ddl$);
     execute format($ddl$
         create policy core_documents_delete on storage.objects
-            for delete to authenticated, core_runtime
+            for delete to authenticated
             using (
                 bucket_id = %L
                 and (storage.foldername(name))[1] = 'tenant'
@@ -162,3 +188,7 @@ end $$;
 -- No comment is written on the `storage` schema or on storage.objects itself: that schema is
 -- Supabase-managed and shared with the other repository. The core domain adds four policies on
 -- one bucket and nothing else, so its footprint here stays visible in a policy listing.
+--
+-- Those four policies are the declared TARGET posture for the bucket prefix, not a working access
+-- path: see the KNOWN LIMIT block at the top of this file and database/README.md §4 before
+-- reporting storage as done.

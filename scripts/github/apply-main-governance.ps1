@@ -1,7 +1,7 @@
-<#
+﻿<#
 .SYNOPSIS
     Aplica (de forma idempotente) la gobernanza de la rama `main` en los repositorios
-    del ecosistema, usando exclusivamente la API REST de GitHub a través de `gh`.
+    del ecosistema, usando exclusivamente la API REST de GitHub a travÃ©s de `gh`.
 
 .DESCRIPTION
     Reglas aplicadas a `main`:
@@ -31,10 +31,10 @@
     Muestra el JSON que se enviaria sin llamar a la API.
 
 .EXAMPLE
-    pwsh ./scripts/github/apply-main-governance.ps1 -DryRun
+    .\scripts\github\apply-main-governance.ps1 -DryRun
 
 .EXAMPLE
-    pwsh ./scripts/github/apply-main-governance.ps1
+    .\scripts\github\apply-main-governance.ps1
 #>
 [CmdletBinding()]
 param(
@@ -89,8 +89,36 @@ Write-Host "  id = $bypassActorId" -ForegroundColor DarkGray
 #
 # required_approving_review_count = 0 es deliberado: GitHub no permite aprobar el propio PR,
 # asi que exigir 1 aprobacion dejaria al unico mantenedor sin poder mergear nunca. El PR
-# sigue siendo OBLIGATORIO (es lo que pide la gobernanza) y la puerta real de calidad son los
-# required status checks de CI. Si en el futuro se incorpora un segundo revisor, subir a 1.
+# sigue siendo OBLIGATORIO (es lo que pide la gobernanza) y la puerta real de calidad es la
+# revision del diff: hoy los checks de CI NO son obligatorios en el ruleset.
+#
+# ESTADO REAL, no el deseado: este ruleset NO declara `required_status_checks`. Consecuencia
+# concreta: `main` acepta un merge con el CI en rojo, y la unica puerta es el PR + la revision
+# del diff. No se declaran aqui para no bloquear el arranque del pipeline, y porque un required
+# check que nunca reporta deja el PR en "Expected â€” waiting for status to be reported" para
+# siempre.
+#
+# COMO EXIGIRLOS CUANDO SE DECIDA (cambio deliberado, revisado en PR): anadir al array `rules`
+# este objeto, con el `context` EXACTAMENTE igual al `name` del job de .github/workflows/ci.yml
+# (hoy: `build & test`) y `integration_id` = 15368, el id global de la app de GitHub Actions, que
+# ata el check a la app que lo emite y no a cualquier cosa que publique ese nombre:
+#
+#     [ordered]@{
+#         type       = 'required_status_checks'
+#         parameters = [ordered]@{
+#             strict_required_status_checks_policy = $false
+#             required_status_checks               = @(
+#                 [ordered]@{ context = 'build & test'; integration_id = 15368 }
+#             )
+#         }
+#     }
+#
+# Despues: .\scripts\github\verify-main-governance.ps1 y comprobar que el PR pendiente pasa de
+# "Expected" a verde. Si el job se renombra, el check obligatorio deja de reportar y bloquea
+# todos los PR: los dos nombres van juntos.
+#
+# Si en el futuro se incorpora un segundo revisor con acceso de escritura: subir
+# required_approving_review_count a 1 (ver docs/governance/branching-and-pr-flow.md).
 #
 # require_last_push_approval = false por el mismo motivo (el ultimo push siempre es del autor).
 # ---------------------------------------------------------------------------------------

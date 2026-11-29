@@ -195,7 +195,12 @@ as $$
 $$;
 
 comment on function core.has_entitlement(uuid, text, uuid) is
-  'Does this account (or this tenant of it, or an account-wide grant) hold a live entitlement '
-  'for the feature? NULL arguments yield false, so a missing tenant claim denies.';
+  'Does this account (or this tenant of it, or an account-wide grant) hold a live entitlement for '
+  'the feature? A NULL account or a NULL feature key yields false (no row can match them). A NULL '
+  'TENANT does NOT deny: it means "account-wide grants only", because the tenant filter is '
+  '`e.tenant_id is null or e.tenant_id = p_tenant_id`, which for p_tenant_id = NULL reduces to '
+  '`e.tenant_id is null`. So a caller without a tenant claim gets TRUE for an account-wide live '
+  'grant and FALSE for a tenant-scoped one. Owner-only: 0009 revokes EXECUTE from core_runtime '
+  'because with the caller-chosen arguments it is a cross-account existence oracle.';
 
 alter function core.has_entitlement(uuid, text, uuid) owner to core_migrator;

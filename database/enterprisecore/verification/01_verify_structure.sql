@@ -6,7 +6,7 @@
 --
 --   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f 01_verify_structure.sql
 --
--- Run it against the shared Supabase project AFTER applying migrations 0001..0010.
+-- Run it against the shared Supabase project AFTER applying migrations 0001..0011.
 -- =====================================================================================
 
 \pset footer off
@@ -196,6 +196,38 @@ begin
     end loop;
 end $$;
 
+\echo ''
+\echo '=== 14. Release ledger: owner, RLS, policies, runtime privileges, recorded versions ==='
+select c.relname                        as table_name,
+       pg_get_userbyid(c.relowner)      as owner,
+       c.relrowsecurity                 as rls_enabled,
+       (select count(*) from pg_policy p where p.polrelid = c.oid) as policies
+from pg_class c
+join pg_namespace n on n.oid = c.relnamespace
+where n.nspname = 'core'
+  and c.relkind = 'r'
+  and c.relname = 'schema_migrations';
+
+-- The ledger is created by migration 0011, not by the migrator, so it is absent on a database
+-- where 0011 has not been applied yet. Report that clearly instead of failing on a missing table.
+select (to_regclass('core.schema_migrations') is not null) as has_ledger \gset
+
+\if :has_ledger
+
+\echo '--- applied versions ---'
+select migration_name, duration_ms, applied_at
+from core.schema_migrations
+order by migration_name;
+
+\else
+
+\echo '!!! core.schema_migrations is MISSING: migration 0011 has not been applied.'
+\echo '!!! EnterpriseCore.Migrator refuses to run until the versioned set is applied; see'
+\echo '!!! database/README.md §2 for the one-time bootstrap.'
+\echo '!!! Assertions A4/A14 below will fail until then, which is the intended behaviour.'
+
+\endif
+
 -- =====================================================================================
 -- ASSERTIONS — a violation aborts the script (run with -v ON_ERROR_STOP=1)
 -- =====================================================================================
@@ -239,25 +271,55 @@ begin
 
     -- A4. No core table is policy-free (a policy-free table is closed, but it is also a bug
     -- signal: it means somebody created a table and forgot this migration).
+    --
+    -- core.schema_migrations is the one documented exception: it is the release ledger, it has no
+    -- tenant/customer/organization column, and it is used during a release where no JWT context
+    -- exists at all. 0011 enables RLS on it and deliberately ships NO policy, so only the owner
+    -- (core_migrator, or a superuser) can read it. A14b asserts that posture explicitly instead
+    -- of this loop accepting a table that merely has "some" policy.
     select string_agg(c.relname, ', ') into v_bad
     from pg_class c
     join pg_namespace n on n.oid = c.relnamespace
     where n.nspname = 'core' and c.relkind = 'r'
+      and c.relname <> 'schema_migrations'
       and not exists (select 1 from pg_policy p where p.polrelid = c.oid);
     if v_bad is not null then
         raise exception 'ASSERT FAIL: core table(s) with no policy at all: %', v_bad;
     end if;
 
-    -- A5. Every write-capable table has a write policy; audit_entry has none for UPDATE/DELETE.
+    -- A5. Every table where the runtime holds INSERT must have a PERMISSIVE INSERT policy.
+    --
+    -- polcmd 'a' is INSERT and '*' is a `for all` policy; a restrictive policy ('for all ...
+    -- as restrictive') does not grant anything, so polpermissive = true is required for the
+    -- policy to count as proof. The UPDATE check is separate (A5b): until this was split, a table
+    -- with an UPDATE policy and no INSERT policy passed a test whose message claimed otherwise.
     select string_agg(c.relname, ', ') into v_bad
     from pg_class c
     join pg_namespace n on n.oid = c.relnamespace
     where n.nspname = 'core' and c.relkind = 'r'
       and c.relname <> 'audit_entry'
       and has_table_privilege('core_runtime', c.oid, 'INSERT')
-      and not exists (select 1 from pg_policy p where p.polrelid = c.oid and p.polcmd in ('a', 'w'));
+      and not exists (select 1 from pg_policy p
+                      where p.polrelid = c.oid
+                        and p.polpermissive
+                        and p.polcmd in ('a', '*'));
     if v_bad is not null then
         raise exception 'ASSERT FAIL: table(s) grant INSERT but have no INSERT policy: %', v_bad;
+    end if;
+
+    -- A5b. Every table where the runtime holds UPDATE must have a PERMISSIVE UPDATE policy.
+    select string_agg(c.relname, ', ') into v_bad
+    from pg_class c
+    join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = 'core' and c.relkind = 'r'
+      and c.relname <> 'audit_entry'
+      and has_table_privilege('core_runtime', c.oid, 'UPDATE')
+      and not exists (select 1 from pg_policy p
+                      where p.polrelid = c.oid
+                        and p.polpermissive
+                        and p.polcmd in ('w', '*'));
+    if v_bad is not null then
+        raise exception 'ASSERT FAIL: table(s) grant UPDATE but have no UPDATE policy: %', v_bad;
     end if;
 
     if exists (
@@ -349,6 +411,24 @@ begin
         raise exception 'ASSERT FAIL: core.membership_role_for is executable by core_runtime';
     end if;
 
+    -- A12b. The entitlement helpers must NOT be executable by the runtime either.
+    --
+    -- Both are SECURITY DEFINER and take the identifier of the caller's choosing, so with EXECUTE
+    -- they answer "does account/entitlement X exist and is it live" for ANY account in the
+    -- project: a cross-account existence oracle. The API uses neither (it reads the entitlement
+    -- table through the policies of 0008), so the grant was removed in 0009 without losing a
+    -- capability. If this assert fires, somebody re-granted a question the application never asks.
+    if has_function_privilege('core_runtime',
+            'core.is_entitlement_active(uuid)', 'EXECUTE') then
+        raise exception 'ASSERT FAIL: core.is_entitlement_active is executable by core_runtime '
+                        '(cross-account existence oracle, no consumer)';
+    end if;
+    if has_function_privilege('core_runtime',
+            'core.has_entitlement(uuid, text, uuid)', 'EXECUTE') then
+        raise exception 'ASSERT FAIL: core.has_entitlement is executable by core_runtime '
+                        '(cross-account existence oracle, no consumer)';
+    end if;
+
     -- A13. No persistent tenant-scoped setting on any role or database.
     if exists (
         select 1 from pg_db_role_setting s, unnest(s.setconfig) cfg
@@ -362,12 +442,46 @@ begin
     end if;
 
     -- A14. Every core table is owned by core_migrator.
+    --
+    -- The release ledger is part of this set on purpose: 0011 hands it to core_migrator
+    -- UNCONDITIONALLY (it runs after 0001, so the role always exists), which is what makes this
+    -- assert meaningful again. A ledger left behind by the old migrator — created before 0001, so
+    -- owned by the deployment role — is repaired by re-applying 0011: the table keeps its rows
+    -- and only the owner changes.
     select string_agg(c.relname || ' -> ' || pg_get_userbyid(c.relowner), ', ') into v_bad
     from pg_class c
     join pg_namespace n on n.oid = c.relnamespace
     where n.nspname = 'core' and c.relkind = 'r' and pg_get_userbyid(c.relowner) <> 'core_migrator';
     if v_bad is not null then
         raise exception 'ASSERT FAIL: table(s) not owned by core_migrator: %', v_bad;
+    end if;
+
+    -- A14b. The release ledger: closed to everybody but its owner, and absent from core_runtime.
+    --
+    -- Checked here rather than through the "every table has a policy" rule of A4 because the
+    -- ledger is the one table whose correct state is RLS ON with NO policy: it is release
+    -- metadata with no tenant dimension, written during a release session that carries no claims.
+    if to_regclass('core.schema_migrations') is null then
+        raise exception 'ASSERT FAIL: core.schema_migrations is missing — migration 0011 has not '
+                        'been applied (the migrator refuses to run without it)';
+    end if;
+
+    if not (select c.relrowsecurity from pg_class c
+            where c.oid = 'core.schema_migrations'::regclass) then
+        raise exception 'ASSERT FAIL: core.schema_migrations has RLS disabled';
+    end if;
+
+    if exists (select 1 from pg_policy p
+               where p.polrelid = 'core.schema_migrations'::regclass) then
+        raise exception 'ASSERT FAIL: core.schema_migrations has a policy; it must have none '
+                        '(owner-only access to release metadata)';
+    end if;
+
+    if has_table_privilege('core_runtime', 'core.schema_migrations', 'SELECT')
+       or has_table_privilege('core_runtime', 'core.schema_migrations', 'INSERT')
+       or has_table_privilege('core_runtime', 'core.schema_migrations', 'UPDATE')
+       or has_table_privilege('core_runtime', 'core.schema_migrations', 'DELETE') then
+        raise exception 'ASSERT FAIL: core_runtime holds a privilege on core.schema_migrations';
     end if;
 
     -- A15. Entitlement columns exist.

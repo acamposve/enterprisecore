@@ -112,9 +112,16 @@ grant select, insert, update, delete on core.membership to core_runtime;
 -- depends on.
 grant select, insert on core.audit_entry to core_runtime;
 
--- Needed for core.audit_entry.id (GENERATED ALWAYS AS IDENTITY). USAGE alone is enough to let
--- the default call nextval(); SELECT is granted so RETURNING id works without a second round trip.
-grant usage, select on all sequences in schema core to core_runtime;
+-- Needed for the identity columns of core.audit_entry and core.entitlement (GENERATED ALWAYS AS
+-- IDENTITY): USAGE alone is enough to let the column default call nextval(), and RETURNING id
+-- needs SELECT on the COLUMN, not on the sequence.
+--
+-- SELECT on the sequences is deliberately NOT granted. It buys nothing the application uses —
+-- nothing in the C# reads last_value() or currval(); grep for nextval/last_value/currval and only
+-- this file matches — and it opens a side channel: last_value of core.audit_entry_id_seq tells any
+-- authenticated caller how many entries exist across ALL tenants, and the same gap between two
+-- reads is the volume another customer produced in that window.
+grant usage on all sequences in schema core to core_runtime;
 
 -- -------------------------------------------------------------------------------------
 -- 4. core_runtime — function allow-list
@@ -125,6 +132,14 @@ grant usage, select on all sequences in schema core to core_runtime;
 -- NOT granted, deliberately: core.membership_role_for(). It is the internal building block of
 -- can_access_scope/can_admin_scope; exposing the raw role adds attack surface without adding
 -- capability, and the helpers already answer every question the application asks.
+--
+-- ALSO NOT granted, and revoked explicitly below: core.is_entitlement_active(uuid) and
+-- core.has_entitlement(uuid, text, uuid). Both are SECURITY DEFINER and take the identifier of the
+-- caller's choice, so with EXECUTE they answer "does this account / this entitlement exist and is
+-- it live" for ANY account in the project — an existence oracle that crosses the tenant boundary
+-- the rest of this schema spends so much effort defending. They exist for the owner's use
+-- (verification scripts, operational queries); the API reads core.entitlement through the
+-- policies of 0008 and calls neither. Granting a question nobody asks is pure surface.
 -- -------------------------------------------------------------------------------------
 grant execute on function core.jwt_claims()                 to core_runtime;
 grant execute on function core.claim_uuid(text)             to core_runtime;
@@ -138,8 +153,11 @@ grant execute on function core.is_active_subject()          to core_runtime;
 grant execute on function core.can_access_scope(uuid, uuid, uuid) to core_runtime;
 grant execute on function core.can_admin_scope(uuid, uuid, uuid)  to core_runtime;
 grant execute on function core.subject_shares_scope(uuid)   to core_runtime;
-grant execute on function core.is_entitlement_active(uuid)  to core_runtime;
-grant execute on function core.has_entitlement(uuid, text, uuid)  to core_runtime;
+
+-- Stated as a REVOKE and not merely as an omission, so the intent survives a future edit of the
+-- list above and is asserted by verification/01 (A12b).
+revoke execute on function core.is_entitlement_active(uuid)         from core_runtime;
+revoke execute on function core.has_entitlement(uuid, text, uuid)   from core_runtime;
 
 -- Trigger plumbing. PostgreSQL checks EXECUTE on a trigger function when the trigger is created,
 -- not on every row, so these grants are belt-and-braces — they also make the privilege picture
@@ -167,6 +185,7 @@ do $$
 declare
     v_creates boolean;
     v_bypass  boolean;
+    v_bad     text;
 begin
     select has_schema_privilege('core_runtime', 'core', 'CREATE') into v_creates;
     select rolbypassrls into v_bypass from pg_roles where rolname = 'core_runtime';
@@ -179,6 +198,25 @@ begin
     end if;
     if pg_has_role('core_runtime', 'core_migrator', 'MEMBER') then
         raise exception 'core_runtime must not be a member of core_migrator';
+    end if;
+
+    -- The two cross-account existence oracles of 0005 must not be reachable from a request. This is
+    -- asserted here (fail the deploy) and again in verification/01 (A12b), because a re-grant in a
+    -- later file is exactly the kind of change that would restore them unnoticed.
+    if has_function_privilege('core_runtime', 'core.is_entitlement_active(uuid)', 'EXECUTE')
+       or has_function_privilege('core_runtime', 'core.has_entitlement(uuid, text, uuid)', 'EXECUTE') then
+        raise exception 'core_runtime must not execute the entitlement helpers '
+                        '(cross-account existence oracle, and the API uses neither)';
+    end if;
+
+    -- Sequence USAGE only: SELECT on a sequence exposes last_value(), a volume side channel.
+    select string_agg(c.relname, ', ') into v_bad
+    from pg_class c
+    join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = 'core' and c.relkind = 'S'
+      and has_sequence_privilege('core_runtime', c.oid, 'SELECT');
+    if v_bad is not null then
+        raise exception 'core_runtime must not hold SELECT on sequence(s): %', v_bad;
     end if;
 end $$;
 
