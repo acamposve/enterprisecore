@@ -1,0 +1,16 @@
+<Solution>
+
+  <Folder Name="/src/">
+    <Project Path="src/EnterpriseCore.Domain/EnterpriseCore.Domain.csproj" />
+    <Project Path="src/EnterpriseCore.Application/EnterpriseCore.Application.csproj" />
+    <Project Path="src/EnterpriseCore.Infrastructure.Postgres/EnterpriseCore.Infrastructure.Postgres.csproj" />
+    <Project Path="src/EnterpriseCore.Api/EnterpriseCore.Api.csproj" />
+    <Project Path="src/EnterpriseCore.Migrator/EnterpriseCore.Migrator.csproj" />
+  </Folder>
+
+  <Folder Name="/tests/">
+    <Project Path="tests/EnterpriseCore.Domain.Tests/EnterpriseCore.Domain.Tests.csproj" />
+    <Project Path="tests/EnterpriseCore.Application.Tests/EnterpriseCore.Application.Tests.csproj" />
+  </Folder>
+
+</Solution>

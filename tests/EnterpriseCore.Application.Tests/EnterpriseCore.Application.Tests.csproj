@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <!-- Ver comentario en EnterpriseCore.Domain.Tests.csproj. -->
+    <EnableNETAnalyzers>false</EnableNETAnalyzers>
+    <!-- CS8765: los dobles de prueba de DbCommand/DbConnection declaran la nulabilidad que impone la
+         clase base de System.Data.Common; el aviso no aporta nada en el andamiaje de pruebas. -->
+    <NoWarn>$(NoWarn);CS8765</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\EnterpriseCore.Domain\EnterpriseCore.Domain.csproj" />
+    <ProjectReference Include="..\..\src\EnterpriseCore.Application\EnterpriseCore.Application.csproj" />
+    <ProjectReference Include="..\..\src\EnterpriseCore.Infrastructure.Postgres\EnterpriseCore.Infrastructure.Postgres.csproj" />
+  </ItemGroup>
+
+</Project>

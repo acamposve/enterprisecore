@@ -1,0 +1,96 @@
+name: ci
+
+# Se dispara en pull request y en push a main. En PR es informativo; en main deja constancia
+# del estado del commit integrado. Los checks NO se declaran obligatorios en el ruleset para no
+# bloquear el arranque: cuando el pipeline demuestre estabilidad, se añaden como required status
+# checks (ver docs/governance/branching-and-pr-flow.md).
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: build & test
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+          # La version exacta la fija global.json; setup-dotnet solo instala la banda.
+
+      - name: NuGet cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore EnterpriseCore.slnx
+
+      - name: Build (warnings as errors)
+        run: dotnet build EnterpriseCore.slnx --no-restore --configuration Release -warnaserror
+
+      - name: Test
+        run: dotnet test EnterpriseCore.slnx --no-build --configuration Release --logger "trx;LogFileName=test-results.trx" --results-directory artifacts/test-results
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: artifacts/test-results
+          retention-days: 7
+          if-no-files-found: warn
+
+  # Guardia de gobernanza: si alguien modifica el script que aplica la proteccion de main,
+  # el cambio pasa por revision visible en el PR en lugar de aplicarse sin control.
+  governance-guard:
+    name: governance guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Los scripts de gobernanza deben existir
+        run: |
+          set -euo pipefail
+          for f in scripts/github/apply-main-governance.ps1 scripts/github/verify-main-governance.ps1; do
+            if [ ! -f "$f" ]; then
+              echo "::error file=$f::Falta el script de gobernanza requerido"
+              exit 1
+            fi
+            echo "OK $f"
+          done
+
+      - name: El unico bypass permitido es acamposve
+        run: |
+          set -euo pipefail
+          # Verifica que no se haya introducido un segundo actor de bypass en el codigo.
+          count=$(grep -o "actor_type *= *'[A-Za-z]*'" scripts/github/apply-main-governance.ps1 | wc -l)
+          if [ "$count" -ne 1 ]; then
+            echo "::error::Se esperaba exactamente un actor de bypass en el ruleset, se encontraron $count"
+            exit 1
+          fi
+          grep -q "actor_type  = 'User'" scripts/github/apply-main-governance.ps1
+          echo "OK: un unico actor de bypass, de tipo User"
