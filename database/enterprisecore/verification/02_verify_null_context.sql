@@ -21,6 +21,8 @@
 begin;
 
 -- Requires the executing role to be a member of core_runtime (migration 0001 grants that to
+-- postgres). Section 9 also switches to core_migrator, because the entitlement helpers are
+-- owner-only since 0009 — so the executing role must be a member of BOTH roles (0001 grants both to
 -- postgres). The RLS behaviour under test is a property of the role, not of this session.
 set local role core_runtime;
 
@@ -289,7 +291,39 @@ begin
 end $$;
 
 \echo ''
-\echo '=== 9. Entitlement helpers are fail-closed ==='
+\echo '=== 9. Entitlement helpers: not callable by the runtime, and fail-closed ==='
+
+-- EXECUTE on both was revoked from core_runtime in 0009: they are SECURITY DEFINER functions that
+-- take the identifier of the caller's choosing, so with EXECUTE they answer "does account or
+-- entitlement X exist and is it live" for ANY account — a cross-account existence oracle. The API
+-- uses neither. The refusal is asserted here so a future GRANT cannot restore the oracle quietly.
+do $$
+declare v_state text := '00000';
+begin
+    begin
+        perform core.is_entitlement_active(gen_random_uuid());
+    exception when others then v_state := sqlstate;
+    end;
+    if v_state <> '42501' then
+        raise exception 'FAIL: core.is_entitlement_active() accepted core_runtime (% instead of 42501)', v_state;
+    end if;
+
+    v_state := '00000';
+    begin
+        perform core.has_entitlement(gen_random_uuid(), 'core.documents', null);
+    exception when others then v_state := sqlstate;
+    end;
+    if v_state <> '42501' then
+        raise exception 'FAIL: core.has_entitlement() accepted core_runtime (% instead of 42501)', v_state;
+    end if;
+
+    raise notice 'OK: the entitlement helpers are not executable by core_runtime';
+end $$;
+
+-- ...and they are still fail-closed when called by their owner. Checked as core_migrator because
+-- that is the only identity allowed to call them at all.
+set local role core_migrator;
+
 do $$
 begin
     if core.is_entitlement_active(gen_random_uuid()) then
@@ -304,8 +338,10 @@ begin
     if core.has_entitlement(gen_random_uuid(), 'core.documents', null) then
         raise exception 'FAIL: has_entitlement() returned true without a stored grant';
     end if;
-    raise notice 'OK: entitlement helpers returned false everywhere';
+    raise notice 'OK: entitlement helpers returned false everywhere there was no grant to report';
 end $$;
+
+set local role core_runtime;
 
 \echo ''
 \echo '=== 10. Audit history is not mutable by the runtime ==='

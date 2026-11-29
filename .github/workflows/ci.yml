@@ -1,9 +1,10 @@
 name: ci
 
-# Se dispara en pull request y en push a main. En PR es informativo; en main deja constancia
-# del estado del commit integrado. Los checks NO se declaran obligatorios en el ruleset para no
-# bloquear el arranque: cuando el pipeline demuestre estabilidad, se añaden como required status
-# checks (ver docs/governance/branching-and-pr-flow.md).
+# Se dispara en pull request y en push a main. Es INFORMATIVO en los dos casos: el ruleset de main
+# NO declara required_status_checks, asi que main acepta un merge con el CI en rojo y la puerta de
+# calidad real es la revision del diff en el PR. Cuando se decida exigir estos checks, anadir
+# `required_status_checks` con el contexto `build & test` (el `name` del job de abajo) e
+# integration_id 15368; instrucciones concretas en docs/governance/branching-and-pr-flow.md.
 
 on:
   pull_request:

@@ -18,32 +18,26 @@ public sealed class MigrationLockUnavailableException : Exception
 /// <summary>
 /// Aplicador de migraciones: un advisory lock de sesión para excluir ejecuciones concurrentes, una
 /// transacción por script y registro en <c>core.schema_migrations</c>.
+/// <para>
+/// El ledger NO lo crea este proceso. Es DDL versionado
+/// (<c>0011_core_migration_ledger.sql</c>) y pertenece a <c>core_migrator</c>, porque un ledger
+/// creado aquí nacía antes de 0001 (el rol todavía no existía), quedaba con otro propietario y
+/// recibía de 0008 una RLS sin política permisiva: el propio migrador no podía leer su historial y
+/// la verificación estructural abortaba. Si la tabla no existe, este runner se detiene con un
+/// mensaje accionable en lugar de improvisar el esquema.
+/// </para>
 /// </summary>
 public sealed class SqlMigrationRunner
 {
     private const long AdvisoryLockKey = 0x454E5453434F5245;
 
-    private const string EnsureSchemaSql = "create schema if not exists core";
-
-    private const string EnsureHistoryTableSql = """
-        create table if not exists core.schema_migrations (
-            migration_name text primary key,
-            checksum text not null,
-            applied_at timestamptz not null default now(),
-            duration_ms integer not null
-        );
-
-        -- El esquema autorizado exige que todo objeto de core sea propiedad de core_migrator
-        -- (verificación de estructura del dominio SQL). El ledger se crea aquí y se cede en el acto
-        -- para no romper ese invariante. Solo se intenta si el rol existe y el ejecutor es miembro.
-        do $$
-        begin
-            if exists (select 1 from pg_roles where rolname = 'core_migrator')
-               and pg_has_role(current_user, 'core_migrator', 'MEMBER') then
-                execute 'alter table core.schema_migrations owner to core_migrator';
-            end if;
-        end;
-        $$;
+    private const string LedgerStatusSql = """
+        select to_regclass('core.schema_migrations') is not null as ledger_exists,
+               coalesce((select r.rolsuper from pg_roles r where r.rolname = current_user), false)
+                 or exists (select 1
+                            from pg_class c
+                            where c.oid = to_regclass('core.schema_migrations')
+                              and pg_get_userbyid(c.relowner) = current_user) as ledger_usable
         """;
 
     private const string ReadHistorySql = """
@@ -80,8 +74,7 @@ public sealed class SqlMigrationRunner
         await AcquireLockAsync(connection, cancellationToken).ConfigureAwait(false);
         try
         {
-            await ExecuteAsync(connection, transaction: null, EnsureSchemaSql, cancellationToken).ConfigureAwait(false);
-            await ExecuteAsync(connection, transaction: null, EnsureHistoryTableSql, cancellationToken).ConfigureAwait(false);
+            await EnsureLedgerAsync(connection, cancellationToken).ConfigureAwait(false);
 
             var applied = await ReadAppliedAsync(connection, cancellationToken).ConfigureAwait(false);
             var appliedCount = 0;
@@ -164,14 +157,46 @@ public sealed class SqlMigrationRunner
         return applied;
     }
 
-    private static async Task ExecuteAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction? transaction,
-        string sql,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// Comprueba que el ledger versionado existe y que esta sesión puede usarlo. No lo crea: crearlo
+    /// aquí es lo que producía un propietario incorrecto y una RLS sin política permisiva (0011 lo
+    /// explica).
+    /// </summary>
+    private static async Task EnsureLedgerAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand(sql, connection, transaction);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new NpgsqlCommand(LedgerStatusSql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+
+        var exists = false;
+        var usable = false;
+        if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            exists = reader.GetBoolean(0);
+            usable = reader.GetBoolean(1);
+        }
+
+        if (!exists)
+        {
+            throw new InvalidOperationException(
+                "No existe core.schema_migrations. El historial de migraciones lo crea la migración " +
+                "versionada 0011_core_migration_ledger.sql; el migrador ya no crea la tabla. Aplica " +
+                "primero el conjunto versionado completo (0001..0011) con el bucle psql documentado " +
+                "en database/README.md §2 y vuelve a ejecutar el migrador.");
+        }
+
+        if (!usable)
+        {
+            // La cuenta es más estrecha que la del error de existencia, y evita el peor modo de
+            // fallo: con RLS activa y sin políticas, un rol que no sea el propietario ve CERO
+            // filas en lugar de recibir un error, y el migrador reaplicaría todas las migraciones
+            // creyendo que la base está vacía.
+            throw new InvalidOperationException(
+                "La conexión no es propietaria de core.schema_migrations ni superusuario. El ledger " +
+                "tiene RLS activa y sin políticas, así que solo su propietario (core_migrator) puede " +
+                "leerlo y escribirlo: con otro rol el historial se leería como vacío y se reaplicarían " +
+                "todas las migraciones. Conecta como superusuario o ejecuta con " +
+                "SET ROLE core_migrator (PGOPTIONS=\"-c role=core_migrator\").");
+        }
     }
 
     private static async Task AcquireLockAsync(NpgsqlConnection connection, CancellationToken cancellationToken)

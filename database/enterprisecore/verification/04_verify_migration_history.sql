@@ -82,7 +82,7 @@ limit 1;
 \echo ''
 \echo '=== 6. What to do with this output ==='
 \echo '* Any version you do not recognise belongs to another repository sharing this project.'
-\echo '* Our own files use the 0001..0010 prefix in this folder; if they were applied through'
+\echo '* Our own files use the 0001..0011 prefix in this folder; if they were applied through'
 \echo '* the CLI they appear here renamed to a 14-digit timestamp. Both forms in one ledger is'
 \echo '* the collision described in database/README.md.'
 \echo '* Before any release: run `supabase migration list --linked` and compare the applied set'
